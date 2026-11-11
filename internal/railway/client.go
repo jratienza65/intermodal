@@ -30,7 +30,8 @@ var (
 	}
 )
 
-const maxRespBytes = 8 << 20 // 8 MiB cap on a single GraphQL response body
+// maxRespBytes is the default cap on a single GraphQL response body.
+const maxRespBytes = 8 << 20 // 8 MiB
 
 // Hooks let the caller observe API traffic (wired to telemetry in main) without
 // coupling this package to Prometheus.
@@ -68,6 +69,9 @@ type Options struct {
 	// RateLimitFloor is the minimum wait applied when Cloudflare rate-limits
 	// (1015) without a Retry-After header. Defaults to 15s.
 	RateLimitFloor time.Duration
+	// MaxResponseBytes caps one response body. A larger body fails with a
+	// BodyError (TooLarge) instead of being decoded. Defaults to 8 MiB.
+	MaxResponseBytes int64
 }
 
 // Client is a Railway GraphQL client. It is safe for concurrent use.
@@ -82,6 +86,7 @@ type Client struct {
 	hooks          Hooks
 	log            *slog.Logger
 	rateLimitFloor time.Duration
+	maxRespBytes   int64
 }
 
 // New builds a Client, applying defaults for any unset option.
@@ -96,6 +101,10 @@ func New(opts Options) *Client {
 		hooks:          opts.Hooks,
 		log:            opts.Logger,
 		rateLimitFloor: opts.RateLimitFloor,
+		maxRespBytes:   opts.MaxResponseBytes,
+	}
+	if c.maxRespBytes <= 0 {
+		c.maxRespBytes = maxRespBytes
 	}
 	if len(c.endpoints) == 0 {
 		c.endpoints = DefaultHTTPEndpoints
@@ -173,6 +182,38 @@ func (e *RateLimitError) Error() string {
 	return fmt.Sprintf("railway: rate limited (status %d, retry after %s)", e.Status, e.RetryAfter)
 }
 
+// BodyError reports a response body that could not be used whole: larger
+// than the client's cap, cut short in transit, or not valid JSON. Asking for
+// less (a smaller page) is the usual way past it.
+type BodyError struct {
+	Op     string
+	Status int
+	// ContentLength is the length the server announced, -1 if it sent none.
+	ContentLength int64
+	// Read is how many bytes were read. When TooLarge, it is cap+1.
+	Read     int
+	TooLarge bool
+	Err      error
+}
+
+func (e *BodyError) Error() string {
+	what := "decode response"
+	switch {
+	case e.TooLarge:
+		what = fmt.Sprintf("response body over the %d-byte cap", e.Read-1)
+	case e.ContentLength >= 0 && int64(e.Read) < e.ContentLength:
+		what = "response body cut short"
+	}
+	msg := fmt.Sprintf("railway: %s (op %s, status %d, content-length %d, read %d bytes)",
+		what, e.Op, e.Status, e.ContentLength, e.Read)
+	if e.Err != nil {
+		msg += ": " + e.Err.Error()
+	}
+	return msg
+}
+
+func (e *BodyError) Unwrap() error { return e.Err }
+
 // GraphQLError is returned when Railway responds 200 with an `errors` array.
 type GraphQLError struct {
 	Messages []string
@@ -217,17 +258,31 @@ func (c *Client) Execute(ctx context.Context, req Request, out any) error {
 
 		// Rotate the starting host each attempt so retries alternate .com/.app
 		// rather than always re-hitting a degraded primary.
-		respBody, status, retryAfter, doErr := c.do(ctx, req.OpName, body, attempt)
+		resp, doErr := c.do(ctx, req.OpName, body, attempt)
+		status, respBody, retryAfter := resp.status, resp.body, resp.retryAfter
 		c.hooks.onRequest(req.OpName, status, doErr)
 		if doErr != nil {
-			// Transport-level error (all hosts failed): retryable.
+			var be *BodyError
+			if errors.As(doErr, &be) && be.TooLarge {
+				// The same request returns the same body: not retryable.
+				return doErr
+			}
+			// Transport-level error (all hosts failed, or the body was cut
+			// off mid-read): retryable.
 			lastErr = doErr
 			continue
 		}
 
 		switch {
 		case status == http.StatusOK && !looksLikeCloudflareRateLimit(respBody):
-			return decodeGraphQL(respBody, out)
+			if err := decodeGraphQL(respBody, out); err != nil {
+				var be *BodyError
+				if errors.As(err, &be) {
+					be.Op, be.Status, be.ContentLength = req.OpName, status, resp.contentLength
+				}
+				return err
+			}
+			return nil
 		case status == http.StatusTooManyRequests || looksLikeCloudflareRateLimit(respBody):
 			ra := retryAfter
 			// Cloudflare's 1015 lock carries no Retry-After but can last minutes;
@@ -248,10 +303,19 @@ func (c *Client) Execute(ctx context.Context, req Request, out any) error {
 	return fmt.Errorf("railway: %q exhausted retries: %w", req.OpName, lastErr)
 }
 
-// do performs one HTTP round trip, rotating hosts on transport failure. It
-// returns the (possibly nil) body, HTTP status, parsed Retry-After, and a
-// non-nil error only when every endpoint failed at the transport layer.
-func (c *Client) do(ctx context.Context, opName string, body []byte, start int) ([]byte, int, time.Duration, error) {
+// response is one HTTP round trip's result.
+type response struct {
+	body          []byte
+	status        int
+	retryAfter    time.Duration
+	contentLength int64 // -1 if unknown
+}
+
+// do performs one HTTP round trip, rotating hosts on transport failure. Its
+// error is non-nil when every endpoint failed at the transport layer, or with
+// a *BodyError when a body was over the cap or could not be read to the end.
+// It never returns a silently truncated body.
+func (c *Client) do(ctx context.Context, opName string, body []byte, start int) (response, error) {
 	var lastErr error
 	n := len(c.endpoints)
 	for i := range n {
@@ -259,7 +323,7 @@ func (c *Client) do(ctx context.Context, opName string, body []byte, start int) 
 		u := base + "?query=" + url.QueryEscape(opName)
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
 		if err != nil {
-			return nil, 0, 0, err
+			return response{}, err
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("Accept", "application/json")
@@ -271,13 +335,28 @@ func (c *Client) do(ctx context.Context, opName string, body []byte, start int) 
 			lastErr = err
 			continue // rotate to fallback host
 		}
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes))
+		b, readErr := io.ReadAll(io.LimitReader(resp.Body, c.maxRespBytes+1))
 		resp.Body.Close()
 
 		c.observeRateLimit(resp.Header)
-		return b, resp.StatusCode, parseRetryAfter(resp.Header), nil
+		r := response{body: b, status: resp.StatusCode, retryAfter: parseRetryAfter(resp.Header), contentLength: resp.ContentLength}
+		be := &BodyError{Op: opName, Status: r.status, ContentLength: r.contentLength, Read: len(b)}
+		switch {
+		case int64(len(b)) > c.maxRespBytes:
+			be.TooLarge = true
+			return r, be
+		case readErr != nil:
+			be.Err = readErr
+			lastErr = be
+			continue // try the fallback host
+		case r.contentLength >= 0 && int64(len(b)) < r.contentLength:
+			be.Err = io.ErrUnexpectedEOF
+			lastErr = be
+			continue
+		}
+		return r, nil
 	}
-	return nil, 0, 0, fmt.Errorf("railway: all endpoints failed: %w", lastErr)
+	return response{}, fmt.Errorf("railway: all endpoints failed: %w", lastErr)
 }
 
 func (c *Client) observeRateLimit(h http.Header) {
@@ -313,7 +392,7 @@ func (c *Client) observeRateLimit(h http.Header) {
 func decodeGraphQL(body []byte, out any) error {
 	var gql graphqlResponse
 	if err := json.Unmarshal(body, &gql); err != nil {
-		return fmt.Errorf("railway: decode response: %w (body: %s)", err, snippet(body))
+		return &BodyError{Read: len(body), ContentLength: -1, Err: fmt.Errorf("%w (body starts: %s)", err, snippet(body))}
 	}
 	if len(gql.Errors) > 0 {
 		msgs := make([]string, len(gql.Errors))
