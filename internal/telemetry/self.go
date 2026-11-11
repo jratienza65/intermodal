@@ -91,6 +91,16 @@ var (
 		Help: "Seconds of log history skipped because a cursor was older than INTERMODAL_LOG_MAX_CATCHUP, labeled by kind. The gap needs a backfill.",
 	}, []string{"kind"})
 
+	LogGaps = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "intermodal_log_gaps_total",
+		Help: "Stretches of a log source that poll mode skipped, by reason. Each is logged as a \"logs: gap\" line with its from/to edges for backfill.",
+	}, []string{"kind", "project", "environment", "service", "reason"})
+
+	LogGapSeconds = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "intermodal_log_gap_seconds_total",
+		Help: "Seconds of log history that poll mode skipped, by reason.",
+	}, []string{"kind", "project", "environment", "service", "reason"})
+
 	LogTimestampSkips = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "intermodal_log_timestamp_skips_total",
 		Help: "Times a poller stepped past a timestamp holding more than a page of lines (lines beyond the page at that instant are lost), labeled by kind.",
@@ -135,6 +145,7 @@ func Collectors() []prometheus.Collector {
 		LogsReceived, LogsForwarded, LogSinkErrors, LogsDropped,
 		SubscriptionsActive, SubscriptionReconnects,
 		LogCursorLag, LogPollErrors, LogCatchUpSkipped, LogTimestampSkips,
+		LogGaps, LogGapSeconds,
 	}
 }
 

@@ -51,6 +51,24 @@ const (
 	maxThrottle = 20
 	// catchUpPageWait is the wait between pages of one round while throttled.
 	catchUpPageWait = time.Second
+	// badPageTries is how many rounds a page that is unreadable even at one
+	// line is retried before it is skipped. Rounds back off, so this is a few
+	// minutes: long enough to ride out a passing fault, short enough that one
+	// bad line cannot stall a source for hours.
+	badPageTries = 5
+	// badPageSkip is how far past an unreadable one-line page the cursor
+	// moves. The bad line is at or after the cursor, its exact time unknown.
+	badPageSkip = time.Second
+)
+
+// Gap reasons: why a poller skipped part of its source. Each skip is counted
+// in intermodal_log_gap_seconds_total and logged as a "logs: gap" line with
+// its exact edges, so it can be backfilled.
+const (
+	gapCatchUp    = "catch_up"        // cursor older than INTERMODAL_LOG_MAX_CATCHUP
+	gapKindLag    = "kind_lag"        // HTTP too far behind its deploy logs for Loki
+	gapUnreadable = "unreadable_page" // a one-line page still could not be read
+	gapTimestamp  = "timestamp"       // more than a page of lines at one instant
 )
 
 var errDelivery = errors.New("a sink dropped part of the page")
@@ -69,7 +87,7 @@ type poller struct {
 	start time.Time // where to begin when no cursor is stored
 	// Lag gauge labels.
 	project, environment, service string
-	fetch                         func(ctx context.Context, anchor time.Time) ([]pollEntry, error)
+	fetch                         func(ctx context.Context, anchor time.Time, limit int) ([]pollEntry, error)
 	// gate, when set, caps the horizon: lines past it wait for a later round.
 	gate func() (time.Time, bool)
 	// floor, when set, is the oldest position worth reading; a cursor behind
@@ -85,6 +103,28 @@ type poller struct {
 	// deployment). The poller then drains up to retireAt + settle and exits.
 	retire   chan struct{}
 	retireAt time.Time
+
+	// limit is the current page size, 0 meaning pollPageSize. It halves
+	// when a page comes back unreadable (too large, cut short, invalid JSON)
+	// and doubles back after each good page. Only the poller's goroutine
+	// touches it, and badAt/badTries.
+	limit int
+	// badAt and badTries count rounds in which the page at badAt was
+	// unreadable even at one line.
+	badAt    time.Time
+	badTries int
+	// failAt and failLimit are the cursor and page size of the last
+	// unreadable page, so a page full of one timestamp knows whether a
+	// larger page is worth trying.
+	failAt    time.Time
+	failLimit int
+}
+
+func (p *poller) pageLimit() int {
+	if p.limit <= 0 || p.limit > pollPageSize {
+		return pollPageSize
+	}
+	return p.limit
 }
 
 // setCursor publishes the poller's position.
@@ -110,9 +150,9 @@ func (m *Manager) deployPoller(env string, tg target.Target, svc *target.Service
 	return &poller{
 		key: key, kind: model.KindDeploy, start: start,
 		project: tg.ProjectName, environment: tg.EnvironmentName, service: service,
-		fetch: func(ctx context.Context, anchor time.Time) ([]pollEntry, error) {
+		fetch: func(ctx context.Context, anchor time.Time, limit int) ([]pollEntry, error) {
 			page, err := m.src.EnvironmentLogsPage(ctx, railway.LogPageParams{
-				ID: env, Filter: filter, Anchor: anchor, AfterLimit: pollPageSize,
+				ID: env, Filter: filter, Anchor: anchor, AfterLimit: limit,
 			})
 			if err != nil {
 				return nil, err
@@ -151,9 +191,9 @@ func (m *Manager) httpPoller(ht svcContext, start time.Time) *poller {
 			}
 			return d.position().Add(-maxKindLag), true
 		},
-		fetch: func(ctx context.Context, anchor time.Time) ([]pollEntry, error) {
+		fetch: func(ctx context.Context, anchor time.Time, limit int) ([]pollEntry, error) {
 			page, err := m.src.HTTPLogsPage(ctx, railway.LogPageParams{
-				ID: ht.deploymentID, Filter: m.httpFilter, Anchor: anchor, AfterLimit: pollPageSize,
+				ID: ht.deploymentID, Filter: m.httpFilter, Anchor: anchor, AfterLimit: limit,
 			})
 			if err != nil {
 				return nil, err
@@ -227,7 +267,7 @@ func (m *Manager) runPoller(ctx context.Context, p *poller) {
 		switch {
 		case err != nil:
 			telemetry.LogPollErrors.WithLabelValues(string(p.kind)).Inc()
-			m.log.Warn("logs: poll failed; retrying from cursor", "source", p.key, "cursor", cur.TS, "err", err)
+			m.log.Warn("logs: poll failed; retrying from cursor", "source", p.key, "cursor", cur.TS, "limit", p.pageLimit(), "err", err)
 			interval = min(interval*2, m.pollMax)
 		case n > 0:
 			interval = m.pollMin
@@ -268,17 +308,15 @@ func (m *Manager) pollOnce(ctx context.Context, p *poller, cur *Cursor) (int, er
 	now := m.now()
 	horizon := now.Add(-m.settle)
 	if floor := now.Add(-m.maxCatchUp); cur.TS.Before(floor) {
-		m.log.Warn("logs: cursor is older than the catch-up limit; skipping ahead (use the backfill tool for the gap)",
-			"source", p.key, "cursor", cur.TS, "skip_to", floor)
 		telemetry.LogCatchUpSkipped.WithLabelValues(string(p.kind)).Add(floor.Sub(cur.TS).Seconds())
+		m.recordGap(p, gapCatchUp, cur.TS, floor)
 		*cur = Cursor{TS: floor}
 		p.setCursor(cur.TS)
 	}
 	if p.floor != nil {
 		if floor, ok := p.floor(); ok && cur.TS.Before(floor) {
-			m.log.Warn("logs: too far behind the deploy logs sharing its Loki stream; skipping ahead (use the backfill tool for the gap)",
-				"source", p.key, "gap_start", cur.TS, "gap_end", floor)
 			telemetry.LogCatchUpSkipped.WithLabelValues(string(p.kind)).Add(floor.Sub(cur.TS).Seconds())
+			m.recordGap(p, gapKindLag, cur.TS, floor)
 			*cur = Cursor{TS: floor}
 			p.setCursor(cur.TS)
 		}
@@ -301,10 +339,30 @@ func (m *Manager) pollOnce(ctx context.Context, p *poller, cur *Cursor) (int, er
 			case <-time.After(time.Duration(float64(catchUpPageWait) * f)):
 			}
 		}
-		page, err := p.fetch(ctx, cur.TS)
+		limit := p.pageLimit()
+		page, err := p.fetch(ctx, cur.TS, limit)
+		var bad *railway.BodyError
+		if errors.As(err, &bad) {
+			skip, err := m.unreadablePage(p, cur, horizon, limit, err)
+			if !skip {
+				if err != nil {
+					return delivered, err
+				}
+				continue // retry at the smaller page size
+			}
+			if err := m.cursors.Save(p.key, *cur); err != nil {
+				m.log.Warn("logs: save cursor failed", "source", p.key, "err", err)
+			}
+			if !cur.TS.Before(horizon) {
+				break
+			}
+			continue
+		}
 		if err != nil {
 			return delivered, err
 		}
+		p.limit = min(limit*2, pollPageSize)
+		p.badTries = 0
 		sort.SliceStable(page, func(i, j int) bool { return page[i].ts.Before(page[j].ts) })
 
 		next := cur.clone()
@@ -333,19 +391,26 @@ func (m *Manager) pollOnce(ctx context.Context, p *poller, cur *Cursor) (int, er
 			return delivered, err
 		}
 
-		full := len(page) >= pollPageSize
+		full := len(page) >= limit
 		stuck := full && !beyond && !next.TS.After(cur.TS)
 		*cur = next
 		p.setCursor(cur.TS)
 		if beyond || !full {
 			break
 		}
-		if stuck {
+		switch {
+		case !stuck:
+		case limit < pollPageSize && !(p.failAt.Equal(cur.TS) && limit*2 >= p.failLimit):
+			// The page was shrunk after an unreadable one and is now full of
+			// one timestamp. Ask again at the doubled limit (set above)
+			// rather than skip the instant; Seen drops what this page
+			// already delivered.
+		default:
 			// A full page of lines sharing one timestamp: anchorDate cannot
 			// page past it. Step over the timestamp; lines beyond this page
 			// at that exact instant are lost.
-			m.log.Warn("logs: more than a page of lines share one timestamp; skipping past it", "source", p.key, "ts", cur.TS)
 			telemetry.LogTimestampSkips.WithLabelValues(string(p.kind)).Inc()
+			m.recordGap(p, gapTimestamp, cur.TS, cur.TS.Add(time.Nanosecond), "limit", limit)
 			*cur = Cursor{TS: cur.TS.Add(time.Nanosecond)}
 			p.setCursor(cur.TS)
 		}
@@ -364,6 +429,57 @@ func (m *Manager) pollOnce(ctx context.Context, p *poller, cur *Cursor) (int, er
 		m.log.Warn("logs: save cursor failed", "source", p.key, "err", err)
 	}
 	return delivered, nil
+}
+
+// unreadablePage handles a page whose body could not be read: too large for
+// the client's cap, cut short, or invalid JSON. It halves the page size and
+// asks for a retry (skip false, err nil). At one line it fails the round
+// (skip false, err set), so the poller backs off and tries again; after
+// badPageTries such rounds on the same cursor it steps the cursor past the
+// line, records the gap and returns skip true.
+func (m *Manager) unreadablePage(p *poller, cur *Cursor, horizon time.Time, limit int, err error) (skip bool, _ error) {
+	p.failAt, p.failLimit = cur.TS, limit
+	if limit > 1 {
+		p.limit = max(limit/2, 1)
+		m.log.Warn("logs: page unreadable; retrying with a smaller page",
+			"source", p.key, "anchor", cur.TS, "limit", limit, "next_limit", p.limit, "err", err)
+		return false, nil
+	}
+	if !p.badAt.Equal(cur.TS) {
+		p.badAt, p.badTries = cur.TS, 0
+	}
+	p.badTries++
+	if p.badTries < badPageTries {
+		return false, fmt.Errorf("one-line page unreadable (try %d of %d before skipping it): %w", p.badTries, badPageTries, err)
+	}
+	to := cur.TS.Add(badPageSkip)
+	if to.After(horizon) {
+		to = horizon
+	}
+	if !to.After(cur.TS) {
+		to = cur.TS.Add(time.Nanosecond)
+	}
+	m.recordGap(p, gapUnreadable, cur.TS, to, "err", err)
+	p.badTries = 0
+	*cur = Cursor{TS: to}
+	p.setCursor(cur.TS)
+	return true, nil
+}
+
+// recordGap counts and logs a stretch [from, to) of a source that was
+// skipped and must be backfilled from Railway to be complete. source is the
+// cursor key: deploy|<environment id>[|<service id>] or http|<deployment id>.
+func (m *Manager) recordGap(p *poller, reason string, from, to time.Time, attrs ...any) {
+	labels := []string{string(p.kind), p.project, p.environment, p.service, reason}
+	telemetry.LogGaps.WithLabelValues(labels...).Inc()
+	telemetry.LogGapSeconds.WithLabelValues(labels...).Add(to.Sub(from).Seconds())
+	args := append([]any{
+		"reason", reason, "source", p.key, "kind", string(p.kind),
+		"project", p.project, "environment", p.environment, "service", p.service,
+		"from", from.UTC().Format(time.RFC3339Nano), "to", to.UTC().Format(time.RFC3339Nano),
+		"seconds", to.Sub(from).Seconds(),
+	}, attrs...)
+	m.log.Warn("logs: gap; these lines were skipped, backfill them from Railway", args...)
 }
 
 // budgetThrottle returns how much to stretch waits: 1 while more than
