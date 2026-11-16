@@ -91,6 +91,16 @@ var (
 		Help: "Seconds of log history skipped because a cursor was older than INTERMODAL_LOG_MAX_CATCHUP, labeled by kind. The gap needs a backfill.",
 	}, []string{"kind"})
 
+	LogFallbackQueries = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "intermodal_log_fallback_queries_total",
+		Help: "Poll mode. Queries a per-service deploy poller made in a fallback mode (mode=deployment_filter: environmentLogs narrowed to the active deployment; mode=deployment_logs: deploymentLogs windows) because Railway refused its service query as scanning too much data.",
+	}, []string{"kind", "project", "environment", "service", "mode"})
+
+	LogFallbackActive = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "intermodal_log_fallback_active",
+		Help: "Poll mode. 1 on the fallback mode a per-service deploy poller is in (deployment_filter or deployment_logs) because Railway refused its service query as scanning too much data. No series while it reads normally.",
+	}, []string{"kind", "project", "environment", "service", "mode"})
+
 	LogGaps = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "intermodal_log_gaps_total",
 		Help: "Stretches of a log source that poll mode skipped, by reason. Each is logged as a \"logs: gap\" line with its from/to edges for backfill.",
@@ -145,7 +155,7 @@ func Collectors() []prometheus.Collector {
 		LogsReceived, LogsForwarded, LogSinkErrors, LogsDropped,
 		SubscriptionsActive, SubscriptionReconnects,
 		LogCursorLag, LogPollErrors, LogCatchUpSkipped, LogTimestampSkips,
-		LogGaps, LogGapSeconds,
+		LogGaps, LogGapSeconds, LogFallbackQueries, LogFallbackActive,
 	}
 }
 

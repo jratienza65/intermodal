@@ -59,6 +59,18 @@ const (
 	// badPageSkip is how far past an unreadable one-line page the cursor
 	// moves. The bad line is at or after the cursor, its exact time unknown.
 	badPageSkip = time.Second
+
+	// When Railway refuses a per-service environmentLogs query as scanning
+	// too much data, the poller first narrows the same query to the
+	// service's active deployment (@deployment:<id>). If Railway refuses
+	// that too, it reads the deployment with deploymentLogs, a time window
+	// at a time: a full, oversized or refused result halves the window.
+	// After fallbackRetry it tries the @service query again.
+	fallbackRetry     = 30 * time.Minute
+	fallbackLimit     = 5000
+	fallbackWindow    = 5 * time.Minute
+	fallbackMaxWindow = time.Hour
+	fallbackMinWindow = time.Second
 )
 
 // Gap reasons: why a poller skipped part of its source. Each skip is counted
@@ -69,7 +81,27 @@ const (
 	gapKindLag    = "kind_lag"        // HTTP too far behind its deploy logs for Loki
 	gapUnreadable = "unreadable_page" // a one-line page still could not be read
 	gapTimestamp  = "timestamp"       // more than a page of lines at one instant
+	gapDense      = "dense_window"    // more than fallbackLimit lines in fallbackMinWindow
 )
+
+// fallbackMode is how a per-service deploy poller reads its service.
+type fallbackMode int
+
+const (
+	modeService        fallbackMode = iota // environmentLogs, @service:<id>
+	modeDeployment                         // environmentLogs, @deployment:<active id>
+	modeDeploymentLogs                     // deploymentLogs windows on the active deployment
+)
+
+func (f fallbackMode) String() string {
+	switch f {
+	case modeDeployment:
+		return "deployment_filter"
+	case modeDeploymentLogs:
+		return "deployment_logs"
+	}
+	return "service_filter"
+}
 
 var errDelivery = errors.New("a sink dropped part of the page")
 
@@ -118,6 +150,15 @@ type poller struct {
 	// larger page is worth trying.
 	failAt    time.Time
 	failLimit int
+
+	// fallback, set on per-service deploy pollers, reads [start, end] of the
+	// service's active deployment with deploymentLogs. mode is how the
+	// service is read now, fallbackUntil when to go back to modeService,
+	// and window the current deploymentLogs window width.
+	fallback      func(ctx context.Context, start, end time.Time, limit int) ([]pollEntry, error)
+	mode          fallbackMode
+	fallbackUntil time.Time
+	window        time.Duration
 }
 
 func (p *poller) pageLimit() int {
@@ -139,37 +180,109 @@ func (p *poller) position() time.Time { return time.Unix(0, p.pos.Load()) }
 
 // deployPoller polls deploy logs: one environment's (svc nil, one query
 // covers every service), or one service's, through a @service:<id> filter
-// on the same environment query.
+// on the same environment query. A per-service poller that Railway refuses
+// falls back to its active deployment; see fallbackMode.
 func (m *Manager) deployPoller(env string, tg target.Target, svc *target.Service, start time.Time) *poller {
-	key, filter, service := "deploy|"+env, m.deployFilter, ""
+	key, service := "deploy|"+env, ""
 	if svc != nil {
 		key += "|" + svc.ID
-		filter = serviceFilter(svc.ID, m.deployFilter)
 		service = svc.Name
 	}
-	return &poller{
+	p := &poller{
 		key: key, kind: model.KindDeploy, start: start,
 		project: tg.ProjectName, environment: tg.EnvironmentName, service: service,
-		fetch: func(ctx context.Context, anchor time.Time, limit int) ([]pollEntry, error) {
-			page, err := m.src.EnvironmentLogsPage(ctx, railway.LogPageParams{
-				ID: env, Filter: filter, Anchor: anchor, AfterLimit: limit,
-			})
-			if err != nil {
-				return nil, err
-			}
-			out := make([]pollEntry, 0, len(page))
-			for _, e := range page {
-				rec, ok := m.convert(e)
-				if !ok {
-					m.log.Debug("logs: skipping deploy line without a timestamp", "environment_id", env)
-					continue
-				}
-				out = append(out, pollEntry{ts: rec.Timestamp, hash: entryHash(e), rec: rec})
-			}
-			return out, nil
-		},
 		retire: make(chan struct{}),
 	}
+	p.fetch = func(ctx context.Context, anchor time.Time, limit int) ([]pollEntry, error) {
+		filter := m.deployFilter
+		if svc != nil {
+			filter = serviceFilter(svc.ID, m.deployFilter)
+			if p.mode == modeDeployment {
+				dep := m.activeDeployment(env, svc.ID)
+				if dep == "" {
+					return nil, fmt.Errorf("logs: no active deployment for service %s", svc.ID)
+				}
+				filter = scopedFilter("@deployment:"+dep, m.deployFilter)
+				telemetry.LogFallbackQueries.WithLabelValues(string(p.kind), p.project, p.environment, p.service, p.mode.String()).Inc()
+			}
+		}
+		page, err := m.src.EnvironmentLogsPage(ctx, railway.LogPageParams{
+			ID: env, Filter: filter, Anchor: anchor, AfterLimit: limit,
+		})
+		if err != nil {
+			return nil, err
+		}
+		out := make([]pollEntry, 0, len(page))
+		for _, e := range page {
+			rec, ok := m.convert(e)
+			if !ok {
+				m.log.Debug("logs: skipping deploy line without a timestamp", "environment_id", env)
+				continue
+			}
+			out = append(out, pollEntry{ts: rec.Timestamp, hash: entryHash(e), rec: rec})
+		}
+		return out, nil
+	}
+	if svc != nil {
+		p.fallback = m.deploymentFallback(env, tg.ProjectID, svc.ID)
+	}
+	return p
+}
+
+// deploymentFallback reads one service's deploy logs through deploymentLogs
+// on its current deployment, looked up at each call so a redeploy is
+// followed. Lines a replaced deployment logs after the handover are not
+// read in this mode.
+func (m *Manager) deploymentFallback(env, projectID, serviceID string) func(context.Context, time.Time, time.Time, int) ([]pollEntry, error) {
+	return func(ctx context.Context, start, end time.Time, limit int) ([]pollEntry, error) {
+		dep := m.activeDeployment(env, serviceID)
+		if dep == "" {
+			return nil, fmt.Errorf("logs: no active deployment for service %s", serviceID)
+		}
+		page, err := m.src.DeploymentLogsRange(ctx, railway.DeploymentLogsParams{
+			DeploymentID: dep, Filter: m.deployFilter, Start: start, End: end, Limit: limit,
+		})
+		if err != nil {
+			return nil, err
+		}
+		out := make([]pollEntry, 0, len(page))
+		for _, e := range page {
+			// deploymentLogs is scoped to one deployment; fill in any tag it
+			// leaves out so the record is attributed like the environment
+			// query's.
+			if e.Tags.ProjectID == "" {
+				e.Tags.ProjectID = projectID
+			}
+			if e.Tags.EnvironmentID == "" {
+				e.Tags.EnvironmentID = env
+			}
+			if e.Tags.ServiceID == "" {
+				e.Tags.ServiceID = serviceID
+			}
+			if e.Tags.DeploymentID == "" {
+				e.Tags.DeploymentID = dep
+			}
+			rec, ok := m.convert(e)
+			if !ok {
+				continue
+			}
+			out = append(out, pollEntry{ts: rec.Timestamp, hash: entryHash(e), rec: rec})
+		}
+		return out, nil
+	}
+}
+
+// activeDeployment is the service's current deployment from the last
+// discovery, or "".
+func (m *Manager) activeDeployment(env, serviceID string) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, s := range m.targets[env].Services {
+		if s.ID == serviceID {
+			return s.DeploymentID
+		}
+	}
+	return ""
 }
 
 // httpPoller polls one deployment's HTTP logs.
@@ -217,7 +330,12 @@ func (m *Manager) httpPoller(ht svcContext, start time.Time) *poller {
 // INTERMODAL_LOG_FILTER. A filter with OR is grouped so the service term
 // applies to every alternative, not only the first.
 func serviceFilter(serviceID, userFilter string) string {
-	f := "@service:" + serviceID
+	return scopedFilter("@service:"+serviceID, userFilter)
+}
+
+// scopedFilter prefixes the user's filter with a scope term such as
+// @service:<id> or @deployment:<id>.
+func scopedFilter(f, userFilter string) string {
 	userFilter = strings.TrimSpace(userFilter)
 	switch {
 	case userFilter == "":
@@ -256,6 +374,9 @@ func (m *Manager) runPoller(ctx context.Context, p *poller) {
 	}
 	p.lag = telemetry.LogCursorLag.Track(string(p.kind), p.project, p.environment, p.service, cur.TS)
 	defer p.lag.Stop()
+	if p.fallback != nil {
+		defer p.setMode(modeService)
+	}
 	p.setCursor(cur.TS)
 
 	interval := m.pollMin
@@ -267,7 +388,11 @@ func (m *Manager) runPoller(ctx context.Context, p *poller) {
 		switch {
 		case err != nil:
 			telemetry.LogPollErrors.WithLabelValues(string(p.kind)).Inc()
-			m.log.Warn("logs: poll failed; retrying from cursor", "source", p.key, "cursor", cur.TS, "limit", p.pageLimit(), "err", err)
+			args := []any{"source", p.key, "cursor", cur.TS, "limit", p.pageLimit(), "err", err}
+			if p.fallback == nil && p.kind == model.KindDeploy && railway.IsQueryTooBroad(err) {
+				args = append(args, "hint", "set INTERMODAL_LOG_DEPLOY_SCOPE=service: per-service pollers fall back to deploymentLogs")
+			}
+			m.log.Warn("logs: poll failed; retrying from cursor", args...)
 			interval = min(interval*2, m.pollMax)
 		case n > 0:
 			interval = m.pollMin
@@ -329,6 +454,14 @@ func (m *Manager) pollOnce(ctx context.Context, p *poller, cur *Cursor) (int, er
 	if !horizon.After(cur.TS) {
 		return 0, nil
 	}
+	if p.fallback != nil && p.mode != modeService {
+		if !now.Before(p.fallbackUntil) {
+			p.setMode(modeService)
+			m.log.Info("logs: trying the per-service log query again", "source", p.key)
+		} else if p.mode == modeDeploymentLogs {
+			return m.pollWindows(ctx, p, cur, horizon)
+		}
+	}
 
 	delivered := 0
 	for first := true; ; first = false {
@@ -341,6 +474,25 @@ func (m *Manager) pollOnce(ctx context.Context, p *poller, cur *Cursor) (int, er
 		}
 		limit := p.pageLimit()
 		page, err := p.fetch(ctx, cur.TS, limit)
+		if p.fallback != nil && p.mode != modeDeploymentLogs && railway.IsQueryTooBroad(err) {
+			// Railway will not run this query at any page size (nor for an
+			// empty minute: the refusal is about the service, not the
+			// window). Narrow to the active deployment; failing that, read
+			// it with deploymentLogs.
+			next := modeDeployment
+			if p.mode == modeDeployment {
+				next = modeDeploymentLogs
+			}
+			p.setMode(next)
+			p.fallbackUntil = now.Add(fallbackRetry)
+			m.log.Warn("logs: Railway refuses this log query as too broad; narrowing it",
+				"source", p.key, "cursor", cur.TS, "mode", next.String(), "retry_service_query_at", p.fallbackUntil, "err", err)
+			if next == modeDeploymentLogs {
+				n, err := m.pollWindows(ctx, p, cur, horizon)
+				return delivered + n, err
+			}
+			continue
+		}
 		var bad *railway.BodyError
 		if errors.As(err, &bad) {
 			skip, err := m.unreadablePage(p, cur, horizon, limit, err)
@@ -429,6 +581,125 @@ func (m *Manager) pollOnce(ctx context.Context, p *poller, cur *Cursor) (int, er
 		m.log.Warn("logs: save cursor failed", "source", p.key, "err", err)
 	}
 	return delivered, nil
+}
+
+// pollWindows delivers [cursor, horizon] of a per-service deploy source
+// through its deployment fallback, one time window at a time. A window whose
+// result is full, oversized, or refused as too broad is halved and asked
+// again; after a good window the width doubles back, up to
+// fallbackMaxWindow. Which lines Railway returns for an over-full window is
+// unspecified, so only a result under the limit counts as complete.
+func (m *Manager) pollWindows(ctx context.Context, p *poller, cur *Cursor, horizon time.Time) (int, error) {
+	if p.window <= 0 {
+		p.window = fallbackWindow
+	}
+	delivered := 0
+	for first := true; cur.TS.Before(horizon); first = false {
+		if f := budgetThrottle(); f > 1 && !first {
+			select {
+			case <-ctx.Done():
+				return delivered, ctx.Err()
+			case <-time.After(time.Duration(float64(catchUpPageWait) * f)):
+			}
+		}
+		end := cur.TS.Add(p.window)
+		if end.After(horizon) {
+			end = horizon
+		}
+		// Railway's startDate is inclusive at millisecond precision; start a
+		// millisecond early so a rounding there can never drop a line. Lines
+		// before the cursor are dropped below and lines at it deduped by
+		// Seen. endDate is exclusive: lines at end come in the next window.
+		telemetry.LogFallbackQueries.WithLabelValues(string(p.kind), p.project, p.environment, p.service, p.mode.String()).Inc()
+		page, err := p.fallback(ctx, cur.TS.Add(-time.Millisecond), end, fallbackLimit)
+		var bad *railway.BodyError
+		tooMuch := err == nil && len(page) >= fallbackLimit
+		if (tooMuch || errors.As(err, &bad) || railway.IsQueryTooBroad(err)) && end.Sub(cur.TS) > fallbackMinWindow {
+			p.window = max(end.Sub(cur.TS)/2, fallbackMinWindow)
+			continue
+		}
+		if err != nil && (bad != nil || railway.IsQueryTooBroad(err)) {
+			// Unreadable or refused even at the narrowest window. Fail the
+			// round so the poller backs off; after badPageTries rounds on
+			// this cursor, skip the window.
+			if !p.badAt.Equal(cur.TS) {
+				p.badAt, p.badTries = cur.TS, 0
+			}
+			p.badTries++
+			if p.badTries < badPageTries {
+				return delivered, fmt.Errorf("deployment-log window unreadable (try %d of %d before skipping it): %w", p.badTries, badPageTries, err)
+			}
+			p.badTries = 0
+			m.recordGap(p, gapUnreadable, cur.TS, end, "err", err)
+			*cur = Cursor{TS: end}
+			p.setCursor(cur.TS)
+			if err := m.cursors.Save(p.key, *cur); err != nil {
+				m.log.Warn("logs: save cursor failed", "source", p.key, "err", err)
+			}
+			continue
+		}
+		if err != nil {
+			return delivered, err
+		}
+		p.badTries = 0
+		sort.SliceStable(page, func(i, j int) bool { return page[i].ts.Before(page[j].ts) })
+
+		next := cur.clone()
+		seen := maps.Clone(cur.Seen)
+		marks := m.marks()
+		for _, e := range page {
+			if e.ts.Before(cur.TS) || e.ts.After(end) {
+				continue
+			}
+			if e.ts.Equal(cur.TS) && seen[e.hash] > 0 {
+				seen[e.hash]--
+				continue
+			}
+			if err := m.dispatchWait(ctx, e.rec); err != nil {
+				return delivered, err
+			}
+			delivered++
+			next.advance(e.ts, e.hash)
+		}
+		if err := m.waitWritten(ctx, marks); err != nil {
+			return delivered, err
+		}
+		if tooMuch {
+			// Still full at the narrowest window: what Railway left out of
+			// it is lost.
+			m.recordGap(p, gapDense, cur.TS, end, "limit", fallbackLimit)
+		}
+		*cur = next
+		// The window is complete, so the cursor can move to its end. Lines
+		// exactly at end were delivered and are in Seen; keep those.
+		if cur.TS.Before(end) {
+			*cur = Cursor{TS: end}
+		}
+		p.setCursor(cur.TS)
+		if err := m.cursors.Save(p.key, *cur); err != nil {
+			m.log.Warn("logs: save cursor failed", "source", p.key, "err", err)
+		}
+		p.window = min(p.window*2, fallbackMaxWindow)
+	}
+	return delivered, nil
+}
+
+// setMode switches how a per-service deploy poller reads its service and
+// updates intermodal_log_fallback_active: 1 on the current fallback mode,
+// no series while reading normally.
+func (p *poller) setMode(mode fallbackMode) {
+	for _, f := range []fallbackMode{modeDeployment, modeDeploymentLogs} {
+		labels := []string{string(p.kind), p.project, p.environment, p.service, f.String()}
+		if f == mode {
+			telemetry.LogFallbackActive.WithLabelValues(labels...).Set(1)
+		} else {
+			telemetry.LogFallbackActive.DeleteLabelValues(labels...)
+		}
+	}
+	p.mode = mode
+	if mode == modeService {
+		p.fallbackUntil = time.Time{}
+	}
 }
 
 // unreadablePage handles a page whose body could not be read: too large for

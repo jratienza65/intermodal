@@ -67,6 +67,10 @@ func (f *fakeSource) HTTPLogsPage(context.Context, railway.LogPageParams) ([]rai
 	return nil, nil
 }
 
+func (f *fakeSource) DeploymentLogsRange(context.Context, railway.DeploymentLogsParams) ([]railway.LogEntry, error) {
+	return nil, nil
+}
+
 // StreamBuildLogs delivers build entries then returns (build logs are finite).
 func (f *fakeSource) StreamBuildLogs(_ context.Context, _ railway.BuildLogStreamParams, fn func(railway.LogEntry) error) error {
 	for _, e := range f.buildEntries {
@@ -540,6 +544,10 @@ func (b *blockingBuildSource) EnvironmentLogsPage(context.Context, railway.LogPa
 }
 
 func (b *blockingBuildSource) HTTPLogsPage(context.Context, railway.LogPageParams) ([]railway.HTTPLogEntry, error) {
+	return nil, nil
+}
+
+func (b *blockingBuildSource) DeploymentLogsRange(context.Context, railway.DeploymentLogsParams) ([]railway.LogEntry, error) {
 	return nil, nil
 }
 

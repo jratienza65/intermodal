@@ -31,6 +31,7 @@ type logSource interface {
 	StreamBuildLogs(ctx context.Context, p railway.BuildLogStreamParams, fn func(railway.LogEntry) error) error
 	EnvironmentLogsPage(ctx context.Context, p railway.LogPageParams) ([]railway.LogEntry, error)
 	HTTPLogsPage(ctx context.Context, p railway.LogPageParams) ([]railway.HTTPLogEntry, error)
+	DeploymentLogsRange(ctx context.Context, p railway.DeploymentLogsParams) ([]railway.LogEntry, error)
 }
 
 // svcContext is the per-service enrichment context for an HTTP- or build-log

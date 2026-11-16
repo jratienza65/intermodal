@@ -3,6 +3,7 @@ package railway
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -73,5 +74,43 @@ func TestRateLimitHookReportsLimit(t *testing.T) {
 	}
 	if remaining != 9324 || limit != 10000 {
 		t.Fatalf("hook got remaining=%d limit=%d", remaining, limit)
+	}
+}
+
+func TestDeploymentLogsRangeVariables(t *testing.T) {
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Variables map[string]any `json:"variables"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		got = body.Variables
+		_, _ = w.Write([]byte(`{"data":{"deploymentLogs":[{"timestamp":"2026-01-15T12:00:00Z","message":"hi"}]}}`))
+	}))
+	defer srv.Close()
+	c := fastClient(Auth{Token: "t", Type: TokenAccount}, srv.URL)
+
+	start := time.Date(2026, 1, 15, 12, 0, 0, 1_500_000, time.UTC) // 1.5ms
+	end := time.Date(2026, 1, 15, 12, 5, 0, 2_000_001, time.UTC)   // 2.000001ms
+	lines, err := c.DeploymentLogsRange(context.Background(), DeploymentLogsParams{DeploymentID: "dep", Start: start, End: end, Limit: 5000})
+	if err != nil || len(lines) != 1 || lines[0].Message != "hi" {
+		t.Fatalf("DeploymentLogsRange = %v, %v", lines, err)
+	}
+	if got["deploymentId"] != "dep" || got["limit"] != float64(5000) ||
+		got["startDate"] != "2026-01-15T12:00:00.001Z" || got["endDate"] != "2026-01-15T12:05:00.003Z" {
+		t.Fatalf("variables = %v", got)
+	}
+	if _, ok := got["filter"]; ok {
+		t.Fatal("empty filter was sent")
+	}
+}
+
+func TestIsQueryTooBroad(t *testing.T) {
+	broad := &GraphQLError{Messages: []string{"This log query scans too much data. Narrow the time range or add a filter (service, deployment, or text) and try again."}}
+	if !IsQueryTooBroad(broad) || !IsQueryTooBroad(fmt.Errorf("wrapped: %w", broad)) {
+		t.Fatal("not recognised")
+	}
+	if IsQueryTooBroad(&GraphQLError{Messages: []string{"Not Authorized"}}) || IsQueryTooBroad(nil) {
+		t.Fatal("false positive")
 	}
 }

@@ -3,6 +3,8 @@ package railway
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 	"time"
 )
 
@@ -265,4 +267,80 @@ func (c *Client) HTTPLogsPage(ctx context.Context, p LogPageParams) ([]HTTPLogEn
 		Variables: p.vars("deploymentId"),
 	}, &res)
 	return res.HTTPLogs, err
+}
+
+// DeploymentLogsParams selects a time window of one deployment's deploy logs.
+// Unlike environmentLogs, deploymentLogs takes a startDate/endDate range and
+// a limit, not an anchor. Measured against Railway: startDate is inclusive
+// (at millisecond precision, so a few earlier lines in that millisecond come
+// back too), endDate is exclusive, and a window holding more than Limit
+// lines returns its newest Limit+1. A full result is therefore not the start
+// of the window; callers narrow the window instead.
+type DeploymentLogsParams struct {
+	DeploymentID string
+	Filter       string
+	Start, End   time.Time
+	Limit        int
+}
+
+const deploymentLogsQuery = `query intermodalDeploymentLogsRange($deploymentId: String!, $filter: String, $startDate: DateTime, $endDate: DateTime, $limit: Int) {
+  deploymentLogs(deploymentId: $deploymentId, filter: $filter, startDate: $startDate, endDate: $endDate, limit: $limit) {
+    timestamp
+    message
+    severity
+    tags { projectId environmentId pluginId serviceId deploymentId deploymentInstanceId snapshotId }
+    attributes { key value }
+  }
+}`
+
+// DeploymentLogsRange fetches up to p.Limit deploy-log lines of one
+// deployment between p.Start and p.End. It reads one deployment, so Railway
+// accepts it for services whose environment-wide query scans too much data.
+func (c *Client) DeploymentLogsRange(ctx context.Context, p DeploymentLogsParams) ([]LogEntry, error) {
+	vars := map[string]any{
+		"deploymentId": p.DeploymentID,
+		// DateTime at millisecond precision, widened outward so the
+		// window is never narrower than asked.
+		"startDate": p.Start.UTC().Truncate(time.Millisecond).Format(msLayout),
+		"endDate":   ceilMilli(p.End).Format(msLayout),
+		"limit":     p.Limit,
+	}
+	if p.Filter != "" {
+		vars["filter"] = p.Filter
+	}
+	var res struct {
+		DeploymentLogs []LogEntry `json:"deploymentLogs"`
+	}
+	err := c.Execute(ctx, Request{
+		OpName:    "intermodalDeploymentLogsRange",
+		Query:     deploymentLogsQuery,
+		Variables: vars,
+	}, &res)
+	return res.DeploymentLogs, err
+}
+
+const msLayout = "2006-01-02T15:04:05.000Z07:00"
+
+func ceilMilli(t time.Time) time.Time {
+	t = t.UTC()
+	if r := t.Truncate(time.Millisecond); !r.Equal(t) {
+		return r.Add(time.Millisecond)
+	}
+	return t
+}
+
+// IsQueryTooBroad reports whether Railway refused a log query because it
+// would scan too much data ("This log query scans too much data. Narrow the
+// time range or add a filter"). Repeating the same query will not help.
+func IsQueryTooBroad(err error) bool {
+	var ge *GraphQLError
+	if !errors.As(err, &ge) {
+		return false
+	}
+	for _, m := range ge.Messages {
+		if strings.Contains(strings.ToLower(m), "scans too much data") {
+			return true
+		}
+	}
+	return false
 }

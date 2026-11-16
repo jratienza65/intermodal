@@ -217,8 +217,10 @@ All of the above carry the labels: `project_id`, `project_name`, `environment_id
 | `intermodal_log_poll_errors_total{kind}` | counter | Poll mode. Failed poll rounds (Railway query error, or a sink dropped part of a page). One sink failure can fail every poller that was waiting on that sink at the time; they resend, so this overcounts. |
 | `intermodal_log_catchup_skipped_seconds_total{kind}` | counter | Poll mode. Seconds of history skipped because a cursor was older than `INTERMODAL_LOG_MAX_CATCHUP`. Any increase is a gap to backfill. |
 | `intermodal_log_timestamp_skips_total{kind}` | counter | Poll mode. Times a poller stepped past a timestamp holding more than a page of lines; lines past the page at that instant are lost. |
-| `intermodal_log_gaps_total{kind,project,environment,service,reason}` | counter | Poll mode. Stretches of a source that were skipped, by `reason`: `catch_up`, `kind_lag`, `unreadable_page` or `timestamp`. Each is also logged as a `logs: gap` line with exact `from`/`to` edges. Any increase is a gap to backfill. |
+| `intermodal_log_gaps_total{kind,project,environment,service,reason}` | counter | Poll mode. Stretches of a source that were skipped, by `reason`: `catch_up`, `kind_lag`, `unreadable_page`, `timestamp` or `dense_window` (more than 5,000 lines in one second of a deployment-logs fallback). Each is also logged as a `logs: gap` line with exact `from`/`to` edges. Any increase is a gap to backfill. |
 | `intermodal_log_gap_seconds_total{kind,project,environment,service,reason}` | counter | Poll mode. Seconds of history in those gaps. |
+| `intermodal_log_fallback_active{kind,project,environment,service,mode}` | gauge | Poll mode, per-service scope. 1 on the fallback `mode` (`deployment_filter` or `deployment_logs`) a deploy poller is in because Railway refused its `@service` query as scanning too much data. No series while it reads normally. |
+| `intermodal_log_fallback_queries_total{kind,project,environment,service,mode}` | counter | Poll mode. Queries made in each fallback mode. |
 
 Standard Go runtime and process collectors are also registered.
 
@@ -279,6 +281,13 @@ Railway's `environmentLogs` and `httpLogs` GraphQL subscriptions deliver only pa
 On Railway, attach a volume to the intermodal service (say at `/data`) and set `INTERMODAL_LOG_CURSOR_FILE=/data/intermodal-cursors.json`. A volume belongs to one service, so give each intermodal service its own. Without it, every redeploy loses whatever is older than `INTERMODAL_LOG_INITIAL_LOOKBACK`.
 
 Railway refuses an environment query that would scan too much data ("This log query scans too much data. Narrow the time range or add a filter"), whatever the time range: a large environment can hit this with a 10-minute window. Set `INTERMODAL_LOG_DEPLOY_SCOPE=service` there. Each service then gets its own deploy poller and cursor (`deploy|<env>|<service>`), and its HTTP pollers gate on that service's deploy poller instead of the environment's. Switching scope starts the new cursors from `INTERMODAL_LOG_INITIAL_LOOKBACK`; the old environment cursor is ignored.
+
+A single noisy service can make even its own `@service:<id>` query scan too much data. Railway then refuses the query at any page size and any time, even for a minute with no lines, because the refusal is about the service's stored volume, not the window. `afterDate` and `beforeDate` don't bound the query, so splitting the window doesn't help. A per-service deploy poller that gets this refusal falls back in two steps, for 30 minutes before it tries the `@service` query again:
+
+1. `deployment_filter`: the same query, narrowed to the service's active deployment with `@deployment:<id>`. Paging, cursors and page shrinking work as before.
+2. `deployment_logs`: if Railway refuses that too, the poller reads the deployment with `deploymentLogs`, which takes a start/end range and a limit (5,000 lines), one time window at a time. The first window is 5 minutes. A window whose result is full, too large or refused is halved and asked again; after a good window the width doubles, up to 1 hour. A full result is never taken as complete, because Railway returns the newest lines of an over-full window.
+
+While a poller is in fallback, `intermodal_log_fallback_active{mode=...}` is 1 and `intermodal_log_fallback_queries_total{mode=...}` counts its queries. Lines that a replaced deployment logs after a redeploy are not read in fallback. In environment scope there is no fallback; the poll-failure warning suggests `INTERMODAL_LOG_DEPLOY_SCOPE=service`.
 
 A page Railway sends back unreadable (over the client's 8 MiB body cap, cut off in transit, or not valid JSON) is asked for again at half the size, down to one line, and the page size grows back after each good page. So a stretch of very large lines is read in smaller pages instead of failing the same request forever. If even a one-line page stays unreadable for 5 rounds (a few minutes, since failing rounds back off), the poller steps 1 second past it and records a gap.
 
