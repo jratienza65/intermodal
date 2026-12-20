@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/jratienza65/intermodal/internal/config"
 	"github.com/jratienza65/intermodal/internal/metrics"
@@ -24,9 +23,8 @@ func init() { Register("otlp", newOTLP) }
 // the exported values match the Prometheus path exactly, using the same
 // measurement mapping.
 type otlpExporter struct {
-	exp   sdkmetric.Exporter
-	res   *resource.Resource
-	start time.Time
+	exp sdkmetric.Exporter
+	res *resource.Resource
 }
 
 func newOTLP(opts Options) (Exporter, error) {
@@ -39,9 +37,8 @@ func newOTLP(opts Options) (Exporter, error) {
 		return nil, fmt.Errorf("otlp: create metric exporter: %w", err)
 	}
 	return &otlpExporter{
-		exp:   exp,
-		res:   resource.NewSchemaless(attribute.String("service.name", cfg.ServiceName)),
-		start: time.Now(),
+		exp: exp,
+		res: resource.NewSchemaless(attribute.String("service.name", cfg.ServiceName)),
 	}, nil
 }
 
@@ -73,9 +70,13 @@ func (e *otlpExporter) buildResourceMetrics(snap *metrics.Snapshot) *metricdata.
 			continue
 		}
 		seen[key] = struct{}{}
+		// StartTime stays unset. These values are Railway's, and Railway's
+		// running totals don't restart when intermodal does. Receivers that
+		// act on start times (Prometheus's created-timestamp zero ingestion,
+		// for one) would otherwise write a 0 at every intermodal restart,
+		// which rate() and increase() read as a counter reset.
 		byMeasure[s.Measurement] = append(byMeasure[s.Measurement], metricdata.DataPoint[float64]{
 			Attributes: set,
-			StartTime:  e.start,
 			Time:       s.Timestamp,
 			Value:      s.Value * info.Factor,
 		})
