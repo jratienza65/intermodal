@@ -87,6 +87,9 @@ func TestBuildResourceMetrics(t *testing.T) {
 	if got := gauge.DataPoints[0].Value; got != 0.5 {
 		t.Errorf("CPU value = %v, want 0.5 (factor 1)", got)
 	}
+	if st := gauge.DataPoints[0].StartTime; !st.IsZero() {
+		t.Errorf("CPU StartTime = %v, want unset (Railway values don't start with intermodal)", st)
+	}
 
 	// --- NETWORK_RX_GB: monotonic cumulative sum, factor 1e9. ---
 	rxName := metrics.Measurements[railway.MeasurementNetworkRxGB].Name
@@ -110,8 +113,8 @@ func TestBuildResourceMetrics(t *testing.T) {
 	if got := sum.DataPoints[0].Value; got != 2e9 {
 		t.Errorf("network value = %v, want 2e9 (factor 1e9)", got)
 	}
-	if !sum.DataPoints[0].StartTime.Equal(e.start) {
-		t.Errorf("network StartTime = %v, want exporter start %v", sum.DataPoints[0].StartTime, e.start)
+	if st := sum.DataPoints[0].StartTime; !st.IsZero() {
+		t.Errorf("network StartTime = %v, want unset (Railway's totals don't restart with intermodal)", st)
 	}
 	if !sum.DataPoints[0].Time.Equal(ts) {
 		t.Errorf("network Time = %v, want %v", sum.DataPoints[0].Time, ts)
